@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     adb::{Adb, Device, ServiceKind},
     pairing::Session,
+    peers::PeerStore,
     worker::{self, Action, EventKind, Snapshot},
 };
 
@@ -33,10 +34,11 @@ struct App {
     selected: usize,
     help: bool,
     demo: bool,
+    paired_ips: Vec<String>,
 }
 
 impl App {
-    fn new(demo: bool) -> Self {
+    fn new(demo: bool, paired_ips: Vec<String>) -> Self {
         let session = Session::new();
         Self {
             qr: session.qr_lines(),
@@ -49,6 +51,7 @@ impl App {
             selected: 0,
             help: false,
             demo,
+            paired_ips,
         }
     }
 
@@ -65,10 +68,18 @@ impl App {
             .filter(|s| s.kind == ServiceKind::Connect)
             .collect()
     }
+
+    fn selected_service(&self) -> Option<&crate::adb::Service> {
+        self.nearby().into_iter().nth(self.selected)
+    }
 }
 
-pub async fn run(adb: Adb, demo: bool) -> Result<()> {
-    let mut app = App::new(demo);
+pub async fn run(adb: Adb, demo: bool, store: Option<PeerStore>) -> Result<()> {
+    let paired_ips: Vec<String> = store
+        .as_ref()
+        .map(|s| s.peers().iter().map(|p| p.ip.clone()).collect())
+        .unwrap_or_default();
+    let mut app = App::new(demo, paired_ips);
     let (sessions, session_rx) = watch::channel(app.session.clone());
     let (actions, action_rx) = mpsc::channel(4);
     let (events_tx, mut events) = mpsc::unbounded_channel();
@@ -82,7 +93,7 @@ pub async fn run(adb: Adb, demo: bool) -> Result<()> {
         None
     } else {
         Some(tokio::spawn(worker::run(
-            adb, session_rx, action_rx, events_tx,
+            adb, session_rx, action_rx, events_tx, store,
         )))
     };
 
@@ -94,7 +105,15 @@ pub async fn run(adb: Adb, demo: bool) -> Result<()> {
                     continue;
                 }
                 match event.kind {
-                    EventKind::Snapshot(snapshot) => app.snapshot = snapshot,
+                    EventKind::Snapshot(snapshot) => {
+                        app.snapshot = snapshot;
+                        let count = app.nearby().len();
+                        if count == 0 {
+                            app.selected = 0;
+                        } else if app.selected >= count {
+                            app.selected = count - 1;
+                        }
+                    }
                     EventKind::Status(status) => app.status = status,
                     EventKind::Log(message) => app.log(message),
                 }
@@ -135,14 +154,18 @@ pub async fn run(adb: Adb, demo: bool) -> Result<()> {
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        app.selected = app.selected.saturating_sub(1)
+                        let count = app.nearby().len();
+                        if count > 0 {
+                            app.selected = if app.selected == 0 {
+                                count - 1
+                            } else {
+                                app.selected - 1
+                            };
+                        }
                     }
                     KeyCode::Enter if !demo => {
-                        let nearby = app.nearby();
-                        if let Some(service) =
-                            nearby.get(app.selected.min(nearby.len().saturating_sub(1)))
-                        {
-                            let address = service.address;
+                        let addr = app.selected_service().map(|s| s.address);
+                        if let Some(address) = addr {
                             if actions.try_send(Action::Connect(address)).is_err() {
                                 app.log(
                                     "A connection request is already queued. Please wait.".into(),
@@ -164,6 +187,54 @@ pub async fn run(adb: Adb, demo: bool) -> Result<()> {
     result
 }
 
+// Shared by both layouts so the highlighted row is always the row Enter connects.
+fn nearby_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let nearby = app.nearby();
+    if nearby.is_empty() {
+        return lines;
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "NEARBY \u{b7} Enter to connect if paired",
+        Style::default().fg(MUTED),
+    )));
+    for (index, service) in nearby.iter().enumerate() {
+        let selected = index == app.selected;
+        let ip = service.address.ip().to_string();
+        let online = app
+            .snapshot
+            .devices
+            .iter()
+            .any(|d| d.serial.starts_with(&ip));
+        let marker = if online {
+            "\u{25cf}"
+        } else if app.paired_ips.contains(&ip) {
+            "\u{25c6}"
+        } else {
+            "\u{25cb}"
+        };
+        let kind_label = match service.kind {
+            ServiceKind::Connect => "connect",
+            ServiceKind::Pairing => "pairing",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", if selected { "\u{203a}" } else { " " }),
+                Style::default().fg(if selected { ACCENT } else { MUTED }),
+            ),
+            Span::styled(
+                format!(
+                    "{} {} ({}) \u{b7} {}",
+                    marker, service.name, kind_label, service.address
+                ),
+                Style::default().fg(if online || selected { ACCENT } else { INK }),
+            ),
+        ]));
+    }
+    lines
+}
+
 fn block(title: &str) -> Block<'_> {
     Block::bordered()
         .title(format!("  {title}  "))
@@ -177,12 +248,26 @@ fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(Block::new().style(Style::default().bg(BG).fg(INK)), area);
     let qr_width = app.qr[0].chars().count() as u16;
     let qr_height = app.qr.len() as u16;
-    let min_width = qr_width + 44;
-    let min_height = qr_height + 16;
-    if area.width < min_width || area.height < min_height {
+    let side_width = qr_width + 44; // side-by-side threshold
+    let stack_width = qr_width + 6; // stacked: QR panel just fits
+    let side_min_h = qr_height + 16; // side-by-side vertical floor
+    let stack_min_h = qr_height + 9; // stacked vertical floor (compact: badge+QR+status+footer)
+                                     // Pick floor from whichever layout could render at this width
+    let floor_h = if area.width >= side_width {
+        side_min_h
+    } else {
+        stack_min_h
+    };
+    let floor_w = stack_width;
+    if (area.width < side_width && area.width < floor_w) || area.height < floor_h {
         frame.render_widget(Paragraph::new(format!(
-            "easyadb\n\nTerminal too small for the QR code.\nResize to at least {min_width} × {min_height} cells.\nCurrent: {} × {}\n\nReduce your terminal font size, or use:\neasyadb pair IP:PAIRING_PORT\n\nq quit", area.width, area.height
+            "easyadb\n\nTerminal too small for the QR code.\nResize to at least {floor_w} × {floor_h} cells.\nCurrent: {} × {}\n\nReduce your terminal font size, or use:\neasyadb pair IP:PAIRING_PORT\n\nq quit", area.width, area.height
         )).style(Style::default().fg(INK)).wrap(Wrap { trim: false }), area.inner(Margin::new(2, 1)));
+        return;
+    }
+    // Stacked layout when side-by-side split doesn't fit
+    if area.width < side_width {
+        draw_stacked(frame, app, area, qr_width, qr_height);
         return;
     }
     let outer = area.inner(Margin::new(2, 1));
@@ -296,21 +381,11 @@ fn draw(frame: &mut Frame, app: &App) {
             Style::default().fg(MUTED),
         )));
     }
-    let nearby = app.nearby();
+    let nearby = nearby_lines(app);
     if !nearby.is_empty() {
-        device_lines.push(Line::from(""));
-        device_lines.push(Line::from(Span::styled(
-            "NEARBY · Enter to connect if paired",
-            Style::default().fg(MUTED),
-        )));
-        for (index, service) in nearby.iter().enumerate() {
-            let selected = index == app.selected.min(nearby.len().saturating_sub(1));
-            device_lines.push(Line::from(Span::styled(
-                format!("{} {}", if selected { "›" } else { " " }, service.address),
-                Style::default().fg(if selected { ACCENT } else { INK }),
-            )));
-        }
+        device_lines.extend(nearby);
     }
+
     let available = side[1].height.saturating_sub(2) as usize;
     if device_lines.len() > available && available > 0 {
         device_lines.truncate(available);
@@ -367,6 +442,105 @@ fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
+/// Stacked layout: QR full-width top, info middle, activity bottom.
+fn draw_stacked(frame: &mut Frame, app: &App, area: Rect, qr_width: u16, qr_height: u16) {
+    let outer = area.inner(Margin::new(1, 1));
+    let sec = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(qr_height + 2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(outer);
+    // badge
+    let badge = if app.demo {
+        "   PREVIEW"
+    } else {
+        "   WIRELESS ADB"
+    };
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(vec![
+            Span::styled(
+                "◈ easyadb",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(badge, Style::default().fg(MUTED)),
+        ])]),
+        sec[0],
+    );
+    // QR panel full width
+    frame.render_widget(block("01 / SCAN TO PAIR"), sec[1]);
+    let qr_area = Rect::new(
+        sec[1].x + (sec[1].width.saturating_sub(qr_width)) / 2,
+        sec[1].y + 1,
+        qr_width,
+        qr_height,
+    );
+    let expired = app.session.remaining().is_zero();
+    if expired {
+        frame.render_widget(
+            Paragraph::new("Expired. Press r.")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(ACCENT)),
+            qr_area,
+        );
+    } else {
+        let lines: Vec<Line> = app.qr.iter().map(|s| Line::from(s.as_str())).collect();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(Color::Black).bg(Color::White)),
+            qr_area,
+        );
+    }
+    // status + steps + devices (combined)
+    let mut info = vec![
+        Line::from(Span::styled(
+            &app.status,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for device in &app.snapshot.devices {
+        let online = device.state == "device";
+        info.push(Line::from(vec![
+            Span::styled(
+                if online { "● " } else { "○ " },
+                Style::default().fg(if online { ACCENT } else { MUTED }),
+            ),
+            Span::raw(format!(
+                "{} · {}",
+                device.model,
+                if online { "online" } else { &device.state }
+            )),
+        ]));
+    }
+    if app.snapshot.devices.is_empty() {
+        info.push(Line::from(Span::styled(
+            "No devices.",
+            Style::default().fg(MUTED),
+        )));
+    }
+    info.extend(nearby_lines(app));
+    frame.render_widget(
+        Paragraph::new(info)
+            .block(block("02 / DEVICES"))
+            .wrap(Wrap { trim: false }),
+        sec[2],
+    );
+    // footer
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" r ", Style::default().fg(ACCENT)),
+            Span::raw("new  "),
+            Span::styled(" ? ", Style::default().fg(ACCENT)),
+            Span::raw("help  "),
+            Span::styled(" q ", Style::default().fg(ACCENT)),
+            Span::raw("quit"),
+        ]))
+        .style(Style::default().fg(MUTED)),
+        sec[3],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,7 +560,7 @@ mod tests {
 
     #[test]
     fn dashboard_renders_without_exposing_secret_as_text() {
-        let app = App::new(false);
+        let app = App::new(false, vec![]);
         let screen = render(120, 42, &app);
         assert!(screen.contains("SCAN TO PAIR"));
         assert!(screen.contains("Ready to scan"));
@@ -395,15 +569,65 @@ mod tests {
 
     #[test]
     fn small_terminal_shows_resize_guidance_instead_of_clipped_qr() {
-        let screen = render(60, 20, &App::new(false));
-        assert!(screen.contains("Resize to at least"));
-        assert!(!screen.contains('█'));
+        // At the stacked floor the QR renders.
+        let screen = render(60, 30, &App::new(false, vec![]));
+        assert!(screen.contains('█'));
+        assert!(!screen.contains("Resize to at least"));
+        // One row below: resize guidance appears instead.
+        let small = render(60, 29, &App::new(false, vec![]));
+        assert!(small.contains("Resize to at least"));
+        assert!(!small.contains('█'));
+    }
+
+    #[test]
+    fn stacked_layout_renders_qr_when_too_narrow_for_side_by_side() {
+        let screen = render(50, 62, &App::new(false, vec![]));
+        assert!(screen.contains("SCAN TO PAIR"));
+        assert!(!screen.contains("Resize"));
     }
 
     #[test]
     fn expired_codes_are_not_rendered() {
-        let mut app = App::new(false);
+        let mut app = App::new(false, vec![]);
         app.session.created = std::time::Instant::now() - crate::pairing::SESSION_TTL;
         assert!(render(120, 42, &app).contains("This code has expired"));
+    }
+
+    #[test]
+    fn selected_clamps_when_list_shrinks() {
+        let mut app = App::new(false, vec![]);
+        let svc = |n: u16| crate::adb::Service {
+            name: format!("s{n}"),
+            kind: ServiceKind::Connect,
+            address: format!("10.0.0.1:{n}").parse().unwrap(),
+        };
+        app.snapshot.services = vec![svc(1), svc(2), svc(3)];
+        app.selected = 2;
+        // Simulate shrink: remove services, only 1 remains.
+        app.snapshot.services.truncate(1);
+        let count = app.nearby().len();
+        if app.selected >= count {
+            app.selected = count - 1;
+        }
+        assert_eq!(app.selected, 0);
+        assert!(app.selected_service().is_some());
+    }
+
+    #[test]
+    fn selected_service_matches_highlight_row() {
+        let mut app = App::new(false, vec![]);
+        let svc = |n: u16| crate::adb::Service {
+            name: format!("svc{n}"),
+            kind: ServiceKind::Connect,
+            address: format!("10.0.0.9:{n}").parse().unwrap(),
+        };
+        app.snapshot.services = vec![svc(10), svc(20), svc(30)];
+        app.selected = 1;
+        let sel = app.selected_service().unwrap();
+        let screen = render(120, 42, &app);
+        let hl = screen.lines().find(|l| l.contains('›')).unwrap();
+        // Assert both identity tokens appear on the highlighted line.
+        assert!(hl.contains(&sel.name));
+        assert!(hl.contains(&sel.address.port().to_string()));
     }
 }

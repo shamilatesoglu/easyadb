@@ -37,6 +37,25 @@ impl Session {
         SESSION_TTL.saturating_sub(self.created.elapsed())
     }
 
+    /// Dark-module grid including 4-module quiet zone. Row-major [y][x].
+    pub fn modules(&self) -> Vec<Vec<bool>> {
+        let qr = QrCode::new(self.payload()).expect("fixed length QR payload fits");
+        let size = qr.width() + 8;
+        (0..size)
+            .map(|y| {
+                (0..size)
+                    .map(|x| {
+                        x >= 4
+                            && y >= 4
+                            && x < size - 4
+                            && y < size - 4
+                            && qr[(x - 4, y - 4)] == Color::Dark
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     // Four light modules on every side are essential for reliable scanning.
     // Half blocks preserve square QR modules with normal terminal fonts.
     pub fn qr_lines(&self) -> Vec<String> {

@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     adb::{Adb, Device, Service, ServiceKind},
     pairing::Session,
+    peers::{self, Peer},
 };
 
 #[derive(Clone, Default)]
@@ -31,30 +32,67 @@ pub enum Action {
     Connect(SocketAddr),
 }
 
-struct Worker {
+pub(crate) struct Flow {
     adb: Adb,
     session: Session,
-    tx: mpsc::UnboundedSender<Event>,
     attempts: u8,
     next_attempt: Instant,
     paired_ip: Option<std::net::IpAddr>,
     paired_guid: Option<String>,
     connected: bool,
     last_error: String,
+    sink: Box<dyn FnMut(EventKind) + Send>,
+    store: Option<peers::PeerStore>,
 }
 
-impl Worker {
-    fn emit(&self, kind: EventKind) {
-        let _ = self.tx.send(Event {
-            session: self.session.name.clone(),
-            kind,
-        });
+struct Worker {
+    #[allow(dead_code)]
+    tx: mpsc::UnboundedSender<Event>,
+    flow: Flow,
+}
+
+impl Flow {
+    pub(crate) fn new(
+        adb: Adb,
+        session: Session,
+        sink: Box<dyn FnMut(EventKind) + Send>,
+        store: Option<peers::PeerStore>,
+    ) -> Self {
+        Self {
+            adb,
+            session,
+            attempts: 0,
+            next_attempt: Instant::now(),
+            paired_ip: None,
+            paired_guid: None,
+            connected: false,
+            last_error: String::new(),
+            sink,
+            store,
+        }
     }
 
-    fn status(&self, text: impl Into<String>) {
+    pub(crate) async fn tick(&mut self) {
+        self.refresh().await;
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    // True when pairing can never succeed: expired session or exhausted attempts, neither paired.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.paired_ip.is_none() && (self.session.remaining().is_zero() || self.attempts >= 3)
+    }
+
+    fn emit(&mut self, kind: EventKind) {
+        (self.sink)(kind);
+    }
+
+    fn status(&mut self, text: impl Into<String>) {
         self.emit(EventKind::Status(text.into()));
     }
-    fn log(&self, text: impl Into<String>) {
+    fn log(&mut self, text: impl Into<String>) {
         self.emit(EventKind::Log(text.into()));
     }
 
@@ -64,6 +102,14 @@ impl Worker {
         if self.last_error != error {
             self.log(error.clone());
             self.last_error = error;
+        }
+    }
+
+    pub(crate) async fn connect_now(&mut self, address: SocketAddr) {
+        self.status("Connecting selected device…");
+        match self.adb.connect(address).await {
+            Ok(msg) => self.log(msg),
+            Err(err) => self.error(format!("Connect failed: {}", reason(&err))),
         }
     }
 
@@ -119,6 +165,23 @@ impl Worker {
                 self.status("Connected");
                 if !self.connected {
                     self.log("Device is online in ADB.");
+                    let g = self.paired_guid.clone();
+                    if let Some(ref mut st) = self.store {
+                        if let Some(dev) = devices.iter().find(|d| {
+                            d.state == "device"
+                                && d.serial.parse::<SocketAddr>().is_ok_and(|a| a.ip() == ip)
+                        }) {
+                            let port = dev.serial.parse::<SocketAddr>().ok().map(|a| a.port());
+                            if let Err(err) = st.remember(Peer {
+                                name: dev.model.clone(),
+                                ip: ip.to_string(),
+                                guid: g,
+                                port,
+                            }) {
+                                self.error(format!("Could not remember this device: {err}"));
+                            }
+                        }
+                    }
                 }
                 self.connected = true;
                 return;
@@ -126,9 +189,32 @@ impl Worker {
             self.connected = false;
             self.status("Paired · waiting for device connection");
             if Instant::now() >= self.next_attempt {
-                if let Some(service) = nearby.first() {
+                // One phone can advertise two connect services; do not let record order choose.
+                let mut pick: Vec<_> = nearby.iter().map(|s| s.address).collect();
+                if pick.len() > 1 {
+                    let guid = self.paired_guid.clone();
+                    let preferred: Vec<_> = nearby
+                        .iter()
+                        .filter(|s| {
+                            guid.as_ref()
+                                .is_some_and(|g| device_service_matches(g, &s.name))
+                                || devices
+                                    .iter()
+                                    .any(|d| device_service_matches(&d.serial, &s.name))
+                        })
+                        .map(|s| s.address)
+                        .collect();
+                    if preferred.len() == 1 {
+                        pick = preferred;
+                    } else {
+                        self.status("Paired · press Enter to choose the device port");
+                        return;
+                    }
+                }
+                if let Some(address) = pick.first() {
+                    let address = *address;
                     self.next_attempt = Instant::now() + Duration::from_secs(10);
-                    match self.adb.connect(service.address).await {
+                    match self.adb.connect(address).await {
                         Ok(_) => self.log("Connection requested; checking ADB device state…"),
                         Err(err) => self.error(format!("Reconnect failed: {}", reason(&err))),
                     }
@@ -137,6 +223,57 @@ impl Worker {
             return;
         }
 
+        // Auto-reconnect a remembered peer. Anything that stops us acting falls through to
+        // pairing, so a stale store can never make a fresh QR unpairable.
+        let scanned = services
+            .iter()
+            .any(|s| s.kind == ServiceKind::Pairing && s.name == self.session.name);
+        let mut ambiguous = false;
+        let mut candidate = None;
+        if !scanned && Instant::now() >= self.next_attempt {
+            if let Some(ref st) = self.store {
+                if let Some(peer) = st.peers().first() {
+                    if let Ok(ip) = peer.ip.parse::<std::net::IpAddr>() {
+                        let online = devices.iter().any(|d| {
+                            d.state == "device"
+                                && d.serial.parse::<SocketAddr>().is_ok_and(|a| a.ip() == ip)
+                        });
+                        let mut svc: Vec<_> = services
+                            .iter()
+                            .filter(|s| s.kind == ServiceKind::Connect && s.address.ip() == ip)
+                            .collect();
+                        if svc.len() > 1 {
+                            svc.retain(|s| {
+                                devices
+                                    .iter()
+                                    .any(|d| device_service_matches(&d.serial, &s.name))
+                            });
+                            if svc.len() != 1 {
+                                // Two devices behind one address: make the user choose.
+                                ambiguous = true;
+                            }
+                        }
+                        if !online && !ambiguous && svc.len() == 1 {
+                            candidate = Some((peer.name.clone(), ip, svc[0].address));
+                        }
+                    }
+                }
+            }
+        }
+        if ambiguous {
+            self.status("Paired before \u{b7} press Enter to reconnect");
+        }
+        if let Some((name, ip, address)) = candidate {
+            self.next_attempt = Instant::now() + Duration::from_secs(10);
+            match self.adb.connect(address).await {
+                Ok(_) => {
+                    self.log(format!("Reconnected {name} \u{b7} {ip}:{}", address.port()));
+                    self.connected = true;
+                    return;
+                }
+                Err(err) => self.error(format!("Reconnect failed: {}", reason(&err))),
+            }
+        }
         if self.session.remaining().is_zero() {
             self.status("QR expired · press r for a new code");
             return;
@@ -165,6 +302,26 @@ impl Worker {
                         .nth(1)
                         .and_then(|s| s.split(']').next())
                         .map(str::to_owned);
+                    let mut note = None;
+                    if let Some(ref mut st) = self.store {
+                        let where_ = st
+                            .path()
+                            .unwrap_or(std::path::Path::new("?"))
+                            .display()
+                            .to_string();
+                        note = st
+                            .remember(Peer {
+                                name: service.name.clone(),
+                                ip: service.address.ip().to_string(),
+                                guid: self.paired_guid.clone(),
+                                port: None,
+                            })
+                            .err()
+                            .map(|err| format!("Paired, but not remembered ({where_}): {err}"));
+                    }
+                    if let Some(message) = note {
+                        self.log(message);
+                    }
                     self.last_error.clear();
                     self.status("Paired · finding connection port…");
                     self.log("Pairing succeeded. Looking for this phone's ADB connection service.");
@@ -182,6 +339,21 @@ impl Worker {
 }
 
 // ADB errors can span several lines; the last non-empty one usually names the cause.
+use std::ops::{Deref, DerefMut};
+
+impl Deref for Worker {
+    type Target = Flow;
+    fn deref(&self) -> &Flow {
+        &self.flow
+    }
+}
+
+impl DerefMut for Worker {
+    fn deref_mut(&mut self) -> &mut Flow {
+        &mut self.flow
+    }
+}
+
 fn reason(err: &anyhow::Error) -> String {
     let text = err.to_string();
     text.lines()
@@ -204,17 +376,37 @@ pub async fn run(
     mut sessions: watch::Receiver<Session>,
     mut actions: mpsc::Receiver<Action>,
     tx: mpsc::UnboundedSender<Event>,
+    store: Option<peers::PeerStore>,
 ) {
-    let make_worker = |session| Worker {
-        adb: adb.clone(),
-        session,
-        tx: tx.clone(),
-        attempts: 0,
-        next_attempt: Instant::now(),
-        paired_ip: None,
-        paired_guid: None,
-        connected: false,
-        last_error: String::new(),
+    let make_worker = |session: Session| {
+        let name = session.name.clone();
+        let tx2 = tx.clone();
+        // Re-read the store: another easyadb process, or this one pairing earlier in the run, may
+        // have written it since the flow we are replacing was built.
+        let mut store = store.clone();
+        if let Some(s) = store.as_mut() {
+            s.load();
+        }
+        Worker {
+            tx: tx.clone(),
+            flow: Flow {
+                adb: adb.clone(),
+                session,
+                attempts: 0,
+                next_attempt: Instant::now(),
+                paired_ip: None,
+                paired_guid: None,
+                connected: false,
+                last_error: String::new(),
+                sink: Box::new(move |kind| {
+                    let _ = tx2.send(Event {
+                        session: name.clone(),
+                        kind,
+                    });
+                }),
+                store,
+            },
+        }
     };
     let initial = sessions.borrow_and_update().clone();
     let mut worker = make_worker(initial);
@@ -228,11 +420,7 @@ pub async fn run(
             }
             action = actions.recv() => {
                 let Some(Action::Connect(address)) = action else { return; };
-                worker.status("Connecting selected device…");
-                match worker.adb.connect(address).await {
-                    Ok(message) => worker.log(message),
-                    Err(err) => worker.error(format!("Connect failed: {}", reason(&err))),
-                }
+                worker.connect_now(address).await;
             }
             _ = interval.tick() => {
                 // Rotation or shutdown cancels an in-flight operation and kills its child process.
@@ -280,15 +468,19 @@ mod tests {
         (
             dir,
             Worker {
-                adb: Adb { path: executable },
-                session,
-                tx,
-                attempts: 0,
-                next_attempt: Instant::now(),
-                paired_ip: None,
-                paired_guid: None,
-                connected: false,
-                last_error: String::new(),
+                tx: tx.clone(),
+                flow: Flow {
+                    adb: Adb { path: executable },
+                    session,
+                    attempts: 0,
+                    next_attempt: Instant::now(),
+                    paired_ip: None,
+                    paired_guid: None,
+                    connected: false,
+                    last_error: String::new(),
+                    sink: Box::new(move |_kind| {}),
+                    store: None,
+                },
             },
         )
     }
@@ -356,5 +548,81 @@ mod tests {
         );
         assert!(worker.paired_ip.is_none());
         assert!(!dir.path().join("connected").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pair_writes_peer_to_store_file() {
+        let (dir, mut worker) = fixture();
+        worker.store = Some(peers::PeerStore::at(dir.path().join("peers.txt")));
+        std::fs::write(dir.path().join("scanned"), "").unwrap();
+        worker.refresh().await;
+        let txt = std::fs::read_to_string(dir.path().join("peers.txt")).unwrap();
+        assert!(txt.contains("ip=192.168.1.42"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remembered_peer_never_blocks_pairing_a_second_device() {
+        let (dir, mut worker) = fixture();
+        worker.flow.store = Some(peers::PeerStore::at(dir.path().join("peers.txt")));
+        worker
+            .flow
+            .store
+            .as_mut()
+            .unwrap()
+            .remember(Peer {
+                name: "old".into(),
+                ip: "192.168.1.99".into(),
+                guid: None,
+                port: None,
+            })
+            .unwrap();
+        std::fs::write(dir.path().join("scanned"), "").unwrap();
+        worker.refresh().await;
+        assert!(
+            dir.path().join("paired").exists(),
+            "a remembered peer must not make a fresh QR unpairable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_reconnect_waits_for_the_backoff_and_reports_the_reason() {
+        let (dir, mut worker) = fixture();
+        worker.flow.store = Some(peers::PeerStore::at(dir.path().join("peers.txt")));
+        worker
+            .flow
+            .store
+            .as_mut()
+            .unwrap()
+            .remember(Peer {
+                name: "old".into(),
+                ip: "192.168.1.99".into(),
+                guid: None,
+                port: None,
+            })
+            .unwrap();
+        worker.next_attempt = Instant::now() + Duration::from_secs(60);
+        worker.refresh().await;
+        let commands = std::fs::read_to_string(dir.path().join("commands")).unwrap_or_default();
+        assert!(
+            !commands.contains("connect 192.168.1.99:42222"),
+            "auto-reconnect must respect the backoff"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_reconnect_skips_when_device_already_online() {
+        let (dir, mut worker) = fixture();
+        worker.store = Some(peers::PeerStore::at(dir.path().join("peers.txt")));
+        worker.paired_ip = Some("192.168.1.42".parse().unwrap());
+        worker.paired_guid = Some("adb-pixel".to_owned());
+        std::fs::write(dir.path().join("connected"), "").unwrap();
+        worker.refresh().await;
+        let cmds = std::fs::read_to_string(dir.path().join("commands")).unwrap();
+        assert!(!cmds.lines().any(|l| l.starts_with("connect ")));
+        assert!(worker.connected);
     }
 }
